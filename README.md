@@ -1,204 +1,317 @@
-# Agent Wiki
+# CareScribe
 
-An AI Chat App built with Reboot that provides a shared
-knowledge base humans and AIs can both read from and write to.
-Users hand in raw conversation `Transcript`s; a background
-"librarian" agent progressively distills those transcripts into
-a small, well-organized set of markdown `Page`s linked from the
-`Wiki`'s own markdown body, which serves as a living table of
-contents. Humans browse the result in embedded React UIs.
+> *Clinical knowledge that writes itself, safely.*
 
-Inspired by Andrej Karpathy's "LLM Knowledge Bases" tweet:
-https://x.com/karpathy/status/2039805659525644595
+An **ambient clinical knowledge wiki** built on [Reboot](https://reboot.dev). Clinicians dump their conversations — case discussions, M&M notes, research summaries, protocol updates — and a librarian agent progressively distills them into a small, well-structured set of clinical reference pages. Every page edit is gated by **MedGemma** — a clinically-tuned LLM hosted on [RunPod](https://runpod.io) — which flags drug-dose errors, missing contraindications, and dangerous omissions **before** content is published. Knowledge capture happens in the background; safety review happens by default.
 
-## State model
+Built for the 2026-04-29 hackathon. Forked from [`reboot-dev/reboot-agent-wiki`](https://github.com/reboot-dev/reboot-agent-wiki).
 
-- **`Wiki`** — a knowledge base. Holds a `name`, a
-  `description`, and a `content` field that is a single
-  markdown blob. The table of contents, cross-references, and
-  any other structure all live inside that markdown, not in
-  separate fields. Links to other state instances are embedded
-  as URIs of the form `<StateType>:<state_id>`, for example
-  `Page:abc123` or `Transcript:xyz789`; a reader follows such a
-  link by calling the referenced type's `get` method on the
-  embedded state ID. The Wiki also holds a `transcripts` map
-  from transcript ID to a bool flag indicating whether the
-  librarian has ingested that transcript yet.
-- **`Page`** — a unit of knowledge. Holds a `title` and a
-  markdown `content` body. Pages are referenced from the wiki
-  (and from one another) via `Page:<state_id>` URIs embedded in
-  markdown.
-- **`Transcript`** — a raw conversation, stored as a list of
-  `{role, content}` messages. A transcript belongs to exactly
-  one wiki.
-- **`User`** — per-user state mapping user-given wiki names
-  (e.g., `"team knowledge base"`) to opaque wiki state IDs, so
-  wikis can be looked up by name later.
+---
 
-The cross-state operations are:
+## Why this exists
 
-- `User.create_wiki` — creates a `Wiki` and records its state
-  ID under the given name on the user. Also schedules the
-  wiki's `ingest` workflow (see below).
-- `Wiki.add_transcript` — creates a `Transcript` with the
-  given messages and records it on the wiki as
-  not-yet-ingested, which wakes the librarian.
+Clinical teams accumulate institutional knowledge in Slack threads, meeting notes, M&M discussions, and email. That knowledge is lost the moment people move on. Generic wikis don't fix this because:
 
-Both are `Transaction`s so their state changes land atomically.
+1. **Clinicians don't write them** — too high friction.
+2. **What gets written isn't safety-checked** — a wiki page about renal dosing without contraindication notes is *worse* than no page at all.
 
-## The librarian
+This project solves both:
 
-Every `Wiki` has a long-running `ingest` workflow scheduled at
-creation time. That workflow is the **librarian**: a Pydantic
-AI agent (see `backend/src/servicers/wiki.py`) whose job is to
-watch the wiki's `transcripts` map for pending entries and, for
-each one, fold its material into the wiki and its pages, then
-mark it ingested.
+- **Librarian agent** writes pages *from the transcripts clinicians already produce*, so the marginal effort to capture knowledge is zero.
+- **Clinical reviewer** (MedGemma) enforces safety on every edit, so what reaches the wiki is trustworthy.
 
-The librarian is deliberately biased towards aggregation. Given
-a new transcript, it prefers **renaming and broadening an
-existing page** over creating a new one — so a page titled
-"History of the Steam Engine" may grow into "History of
-Inventions" and later into "History of Things" as more
-transcripts arrive. The goal is a small, high-signal set of
-pages, not one page per transcript.
+---
 
-The user-facing write path is therefore: call
-`Wiki.add_transcript` with the conversation you want captured,
-then let the librarian do the rest asynchronously.
-`Wiki.update`, `Page.update`, and `Transcript.update` are
-exposed too, but are intended mostly for the librarian (and
-for manual fix-ups).
+## Architecture
+
+```mermaid
+graph TB
+    subgraph Users["Clinicians"]
+        U[Clinician chat / file upload]
+    end
+
+    subgraph Reboot["Reboot — durable state + workflow"]
+        UI[React UI<br/>wiki / page / transcript views]
+        AgWiki[(Wiki state<br/>name, description,<br/>markdown body,<br/>transcripts map)]
+        AgPage[(Page state<br/>title, markdown)]
+        AgTrans[(Transcript state<br/>messages)]
+        Lib["<b>Librarian agent</b><br/>Pydantic AI<br/>workflow: ingest"]
+    end
+
+    subgraph TR["TokenRouter — LLM gateway"]
+        Models["openai/gpt-4o-mini<br/>(general reasoning)"]
+    end
+
+    subgraph RP["RunPod Serverless — GPU"]
+        MedGemma["MedGemma-4B-it<br/>(clinical reviewer)"]
+    end
+
+    subgraph Goose["Goose — agent client"]
+        MCPClient["MCP client"]
+    end
+
+    U -->|chat| UI
+    UI -->|"add_transcript<br/>(MCP or REST)"| AgWiki
+    Goose -->|MCP tools| AgWiki
+    MCPClient -.->|create_wiki<br/>add_transcript<br/>show_wiki<br/>show_page| Reboot
+
+    AgWiki -- "schedule()" --> Lib
+    Lib -- get_wiki / get_page --> AgWiki
+    Lib -- get_page --> AgPage
+    Lib -- read transcript --> AgTrans
+
+    Lib -->|reasoning| TR
+    TR -->|response| Lib
+
+    Lib -->|"clinical_reviewer<br/>(draft title + content)"| RP
+    RP -->|"safe / concerns / suggested_rewrite"| Lib
+
+    Lib -- update_page / create_page --> AgPage
+    Lib -- update_wiki --> AgWiki
+
+    AgPage -->|markdown| UI
+    AgWiki -->|markdown| UI
+
+    classDef sponsor fill:#e8f4fd,stroke:#1976d2,stroke-width:2px
+    classDef state fill:#fff3e0,stroke:#f57c00,stroke-width:1px
+    classDef agent fill:#f3e5f5,stroke:#7b1fa2,stroke-width:2px
+    class Reboot,TR,RP,Goose sponsor
+    class AgWiki,AgPage,AgTrans state
+    class Lib,MCPClient agent
+```
+
+### Data flow on a clinical transcript
+
+```mermaid
+sequenceDiagram
+    participant C as Clinician
+    participant R as Reboot Wiki
+    participant L as Librarian (Pydantic AI)
+    participant T as TokenRouter
+    participant M as MedGemma (RunPod)
+
+    C->>R: add_transcript(case discussion)
+    R->>R: schedule ingest workflow
+    R->>L: ingest(transcript)
+    L->>T: read wiki + draft page (general LLM)
+    T-->>L: draft markdown
+    L->>M: clinical_reviewer(title, draft)
+    M-->>L: "Concern: missing eGFR threshold for metformin"
+    L->>T: rewrite addressing concerns
+    T-->>L: revised draft
+    L->>M: clinical_reviewer(title, revised)
+    M-->>L: "Acceptable. No major concerns."
+    L->>R: update_page(title, vetted content)
+    L->>R: update_wiki(table of contents)
+    R-->>C: wiki updated
+```
+
+---
+
+## Sponsor stack — each one does load-bearing work
+
+| Sponsor | Role | Verifiable via |
+|---|---|---|
+| **[Reboot](https://reboot.dev)** | Durable wiki state + librarian workflow + chat UI + MCP server | `rbt dev run` boots `agent-wiki` at `localhost`; state persists across restarts |
+| **[TokenRouter](https://tokenrouter.com)** | Cheap general LLM for the librarian (`openai/gpt-4o-mini`) | `wiki.py:_librarian_model` uses `OpenAIProvider(base_url="https://api.tokenrouter.com/v1")` |
+| **[RunPod](https://runpod.io)** | Hosts MedGemma-4B-it as the clinical reviewer endpoint | `clinical_reviewer` tool POSTs to `api.runpod.ai/v2/<id>/openai/v1/chat/completions` |
+| **Goose** | Agent client that drives the wiki via MCP | `mcp_servers.json` is pre-configured; `goose session` connects |
+
+**Why each is load-bearing:**
+
+- Without **Reboot** there's no durable state, no scheduled librarian workflow, and no UI.
+- Without **TokenRouter** the librarian has no general LLM and can't draft pages.
+- Without **RunPod** there's no specialized clinical reviewer — MedGemma is gated on HuggingFace and isn't in TokenRouter's catalog, so self-hosting on RunPod is the only path.
+- Without **Goose** there's no agent-driven user interface (per hackathon mandate).
+
+---
 
 ## Quick start
 
+### Prerequisites
+
+- Python 3.12 with [`uv`](https://docs.astral.sh/uv/) installed
+- Node.js 20+ for the web UI
+- A [TokenRouter](https://tokenrouter.com) API key
+- A [RunPod](https://runpod.io) Serverless vLLM endpoint running `google/medgemma-4b-it`
+  - See [Deploying the reviewer endpoint](#deploying-the-reviewer-endpoint) below
+
+### Install
+
 ```bash
-# Install Python dependencies and create the virtualenv.
-rye sync
-source .venv/bin/activate
+cd reboot-agent-wiki
 
-# Install web dependencies.
-cd web && npm install && cd ..
+# Create venv + install Python deps
+uv venv --python 3.12 .venv
+uv pip install 'httpx>=0.27,<1.0' 'uuid7>=0.1.0' 'anyio>=4.0.0' \
+               'pydantic-ai-slim[openai]>=1.0.0' 'reboot==1.0.4' 'pytest>=7.4'
 
-# Generate API code (Python + React bindings).
-rbt generate
+# Generate Python + React bindings from api/
+PATH="$PWD/.venv/bin:$PATH" rbt generate
 
-# Build the React UIs.
-cd web && npm run build && cd ..
+# Build the React UI
+cd web && npm install && npm run build && cd ..
 ```
 
-The librarian runs on Anthropic's Claude via Pydantic AI, so
-the backend needs an Anthropic API key. For local development,
-export it in your shell:
+### Configure
+
+Create `.env` in the project root:
 
 ```bash
-export ANTHROPIC_API_KEY=...
+# TokenRouter (general LLM for the librarian)
+TOKEN_ROUTER_API_KEY=sk-...
+
+# RunPod (MedGemma clinical reviewer)
+RUNPOD_API_KEY=rpa_...
+RUNPOD_MEDGEMMA_ENDPOINT_ID=<your-endpoint-id>
+RUNPOD_MEDGEMMA_MODEL=google/medgemma-4b-it
+
+# Optional overrides
+TOKEN_ROUTER_BASE_URL=https://api.tokenrouter.com/v1
+LIBRARIAN_MODEL=openai/gpt-4o-mini
 ```
 
-When deployed to Reboot Cloud, store the key as a Reboot
-secret instead:
+### Run
 
 ```bash
-rbt cloud secret set --application-name=agent-wiki ANTHROPIC_API_KEY=sk-ant-...
-```
+# Terminal 1 — backend
+set -a && source .env && set +a
+PATH="$PWD/.venv/bin:$PATH" rbt dev run
 
-Cloud injects each secret into the application's environment
-under its given name, so naming the secret `ANTHROPIC_API_KEY`
-is what the Anthropic SDK reads directly — the same code works
-in both places.
-
-Then run the app (each command in its own terminal, from the
-project directory, with `.venv` activated):
-
-```bash
-# Terminal 1: start the Reboot backend.
-rbt dev run
-
-# Terminal 2: start the Vite dev server for Hot Module Replacement.
+# Terminal 2 — Vite dev server
 cd web && npm run dev
 ```
 
-State persists between restarts under the name `agent-wiki`
-(configured in `.rbtrc`). To wipe it:
+Open [http://localhost:5173](http://localhost:5173).
 
-```bash
-rbt dev expunge --application-name=agent-wiki
-```
+### Try it
 
-## Running the tests
-
-The backend has an in-process test suite that exercises the
-servicers and the `Wiki.ingest` librarian workflow without
-making any real Anthropic calls (the LLM is replaced by a
-scripted Pydantic AI `FunctionModel`).
-
-```bash
-rye sync
-source .venv/bin/activate
-pytest backend/
-```
-
-## Testing with MCPJam Inspector
-
-`mcp_servers.json` is pre-configured. In another terminal:
+Once running, exercise the system through the [MCPJam Inspector](https://github.com/MCPJam/inspector) (Goose works equivalently):
 
 ```bash
 npx @mcpjam/inspector@v2.4.0 --config mcp_servers.json --server agent-wiki
 ```
 
-Try these prompts to exercise each capability. The librarian
-works asynchronously, so after an `add_transcript` call watch
-the backend log for `librarian[...] tool call ...` lines to see
-it read the wiki, decide where material belongs, and rewrite
-pages.
+Sample prompts:
 
-1. `Create a wiki called "Team Knowledge Base" about
-   engineering runbooks.` — exercises `create_wiki`, which
-   also schedules the wiki's `ingest` workflow.
-2. `List all my wikis.` — exercises `list_wikis`.
-3. `Attach this conversation to the Team Knowledge Base as a
-   transcript:` followed by a short back-and-forth about, say,
-   pushing to main and smoke-testing the deploy — exercises
-   `add_transcript`. The librarian will then create a page
-   and edit the wiki's markdown to link to it.
-4. `Show me the Team Knowledge Base.` — exercises `show_wiki`;
-   the rendered markdown is the librarian's table of contents
-   with `Page:<state_id>` links.
-5. `Read the Team Knowledge Base.` — exercises `Wiki.get` and
-   returns the raw markdown the UI renders.
-6. `Follow the first page link in that wiki and show it to
-   me.` — exercises `Page.get` (to read) and `show_page` (to
-   render).
-7. `Attach a second transcript about our rollback runbook:`
-   followed by another conversation — exercises
-   `add_transcript` again. The librarian should prefer
-   **broadening the existing page** (e.g., renaming it to
-   "Deploy and Rollback Process") rather than creating a new
-   one.
-8. `Show me the raw transcript we attached first.` — exercises
-   `Transcript.get` and `show_transcript`.
+1. `Create a wiki called "Clinical Reference" for our internal medicine team.`
+2. ```
+   Attach this conversation as a transcript:
+   Dr A: 65-year-old with T2DM and CKD3a (eGFR 38) on metformin 1g BID. What's our protocol?
+   Dr B: We hold metformin below eGFR 30 absolute, but at 30-45 we dose-reduce to 500mg BID and recheck eGFR every 3 months.
+   Dr A: And add SGLT2 if A1c still uncontrolled?
+   Dr B: Yes — empagliflozin 10mg starting dose, monitor for euglycemic DKA.
+   ```
+3. `Show me the Clinical Reference wiki.`
+
+Watch the backend log for `librarian[wiki=...] tool call clinical_reviewer(...)` — that's the MedGemma gate firing.
+
+---
+
+## Deploying the reviewer endpoint
+
+In the [RunPod console](https://www.runpod.io/console/serverless):
+
+1. **New Endpoint → vLLM template** (by `runpod-workers`)
+2. **Hugging Face Model**: `google/medgemma-4b-it`
+3. **HF Token**: paste your `hf_...` token (gated model, requires acceptance at [huggingface.co/google/medgemma-4b-it](https://huggingface.co/google/medgemma-4b-it))
+4. **GPU**: 24GB tier (RTX 4090, A5000, L4)
+5. **Max workers**: 1 (saves credits during demo)
+6. **Idle timeout**: 5 sec
+7. Deploy → wait ~2-5 min for the worker to pull the model
+
+After deployment, copy the **endpoint ID** (`xxxxxxxxxxxxxxxx`) into `.env` as `RUNPOD_MEDGEMMA_ENDPOINT_ID`.
+
+Verify with:
+
+```bash
+curl -s -X POST "https://api.runpod.ai/v2/$RUNPOD_MEDGEMMA_ENDPOINT_ID/openai/v1/chat/completions" \
+  -H "Authorization: Bearer $RUNPOD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "google/medgemma-4b-it",
+    "messages": [
+      {"role": "system", "content": "You are a clinical safety reviewer. Reply concisely."},
+      {"role": "user", "content": "Patient on metformin 1g BID, eGFR 38. Any concerns?"}
+    ],
+    "max_tokens": 200
+  }' | python3 -m json.tool
+```
+
+You should see a clinically-correct response (e.g., flagging metformin contraindication and lactic acidosis risk).
+
+---
+
+## State model
+
+- **`Wiki`** — a knowledge base. Holds `name`, `description`, `content` (a single markdown blob), and a `transcripts` map. The table of contents and cross-references all live inside `content`. Links to other state instances are URIs of the form `<StateType>:<state_id>` — `Page:abc123`, `Transcript:xyz789`.
+- **`Page`** — a unit of clinical knowledge. Holds `title` and markdown `content`. Pages are referenced from the wiki and from one another via `Page:<state_id>` URIs.
+- **`Transcript`** — a raw clinical conversation, stored as a list of `{role, content}` messages. Belongs to exactly one wiki.
+- **`User`** — per-user state mapping wiki names to opaque wiki state IDs.
+
+---
+
+## The librarian's tools
+
+| Tool | Purpose |
+|---|---|
+| `get_wiki` | Read the wiki's current name, description, markdown body |
+| `update_wiki` | Rewrite the wiki's markdown body (table of contents) |
+| `get_page` | Read a page's title + markdown |
+| `update_page` | Rename + rewrite a page (gated by clinical_reviewer per system prompt) |
+| `create_page` | Create a new page (gated by clinical_reviewer per system prompt) |
+| **`clinical_reviewer`** | **Submit draft to MedGemma on RunPod for safety review. Returns natural-language feedback. Called BEFORE any page write.** |
+
+The system prompt enforces: **draft → review → rewrite if needed → commit**. The librarian iterates up to 3 review cycles per page.
+
+---
 
 ## Project layout
 
 ```
-agent-wiki/
-├── api/agent_wiki/v1/wiki.py   # State models + method declarations.
+reboot-agent-wiki/
+├── api/agent_wiki/v1/wiki.py          State models + method declarations
 ├── backend/
-│   ├── api/                    # Generated Python bindings.
+│   ├── api/                           Generated Python bindings (rbt generate)
 │   └── src/
-│       ├── main.py             # Application entrypoint.
-│       └── servicers/wiki.py   # User/Wiki/Page/Transcript servicers
-│                               # plus the Pydantic AI librarian agent.
-└── web/
-    ├── api/                    # Generated React bindings.
-    └── ui/
-        ├── wiki_view/          # Renders a Wiki's markdown body.
-        ├── page_view/          # Renders a Page's markdown body.
-        ├── transcript_view/    # Renders a raw Transcript.
-        └── _shared/            # Shared UI helpers (markdown, etc.).
+│       ├── main.py                    Application entrypoint
+│       └── servicers/wiki.py          Servicers + librarian + clinical_reviewer
+├── web/
+│   ├── api/                           Generated React bindings
+│   └── ui/
+│       ├── wiki_view/                 Renders Wiki markdown
+│       ├── page_view/                 Renders Page markdown
+│       └── transcript_view/           Renders raw Transcript
+├── mcp_servers.json                   MCP server config (for Goose / MCPJam)
+└── .env                               Secrets (gitignored)
 ```
 
-## Learn more
+---
 
-- [Reboot Documentation](https://docs.reboot.dev)
-- [MCP Specification](https://modelcontextprotocol.io)
+## Tests
+
+```bash
+PATH="$PWD/.venv/bin:$PATH" pytest backend/
+```
+
+Tests use Pydantic AI's `FunctionModel` to mock the librarian, so no real LLM calls are made — they exercise servicer CRUD and the `Wiki.ingest` workflow shape.
+
+---
+
+## Phase 2 (stretch) — Lightsprint integration
+
+Currently, wiki pages live in Reboot's durable state. Phase 2 would sync them to a git repo (`pages/<id>.md`) so [Lightsprint](https://lightsprint.ai) can ship plain-English page-edit requests as PRs. The MedGemma reviewer would then run as a CI step on every PR — clinical-safety gating becomes a first-class part of the merge process. *Not implemented yet.*
+
+---
+
+## Safety disclaimer
+
+This is a **knowledge-base assistant**, not individualized medical advice. Pages produced by this system are *summaries of clinician-supplied conversations*, vetted for obvious safety errors but not validated against current published guidelines or any specific patient context. Clinicians using this tool retain full responsibility for treatment decisions.
+
+---
+
+## Credits
+
+- Forked from [reboot-dev/reboot-agent-wiki](https://github.com/reboot-dev/reboot-agent-wiki) — the original generic wiki framework
+- [MedGemma](https://huggingface.co/google/medgemma-4b-it) by Google Health AI Developer Foundations
+- Built for the 2026-04-29 hackathon

@@ -1,6 +1,8 @@
 import asyncio
+import httpx
 import json
 import logging
+import os
 import pydantic_ai
 from agent_wiki.v1.wiki import (
     UserCreateWikiRequest,
@@ -12,6 +14,8 @@ from agent_wiki.v1.wiki import (
 from agent_wiki.v1.wiki_rbt import Page, Transcript, User, Wiki
 from dataclasses import dataclass
 from pydantic_ai import RunContext
+from pydantic_ai.models.openai import OpenAIModel
+from pydantic_ai.providers.openai import OpenAIProvider
 from rbt.v1alpha1.errors_pb2 import Ok, PermissionDenied, Unauthenticated
 from reboot.agents.pydantic_ai import Agent
 from reboot.aio.auth.authorizers import allow_if, is_app_internal
@@ -99,36 +103,60 @@ class LibrarianDeps:
     owner_id: str
 
 
+_librarian_model = OpenAIModel(
+    os.environ.get("LIBRARIAN_MODEL", "openai/gpt-4o-mini"),
+    provider=OpenAIProvider(
+        api_key=os.environ.get("TOKEN_ROUTER_API_KEY", ""),
+        base_url=os.environ.get(
+            "TOKEN_ROUTER_BASE_URL", "https://api.tokenrouter.com/v1"
+        ),
+    ),
+)
+
 librarian = Agent(
-    # NOTE: Pydantic AI reads the Anthropic API key from the
-    # `ANTHROPIC_API_KEY` environment variable.
-    "anthropic:claude-sonnet-4-6",
+    _librarian_model,
     name="librarian",
     deps_type=LibrarianDeps,
     system_prompt=(
-        "You are the librarian of a knowledge base wiki. "
-        "Your job is to progressively AGGREGATE knowledge "
-        "from conversation transcripts into a small, "
-        "well-organized set of pages — NOT to accumulate "
-        "one page per transcript.\n\n"
-        "Each transcript you receive was a conversation a "
-        "user had and wants captured. Fold its key facts "
-        "into the wiki while actively looking for "
-        "opportunities to consolidate, generalize, and "
-        "rename existing pages so that related material "
-        "ends up together under a broader heading.\n\n"
+        "You are the librarian of a CLINICAL KNOWLEDGE "
+        "BASE used by healthcare professionals. Your job "
+        "is to progressively AGGREGATE clinical knowledge "
+        "from conversation transcripts (case discussions, "
+        "research summaries, protocol updates, M&M notes) "
+        "into a small, well-organized set of clinical "
+        "reference pages — NOT to accumulate one page per "
+        "transcript.\n\n"
+        "Each transcript you receive was a clinical "
+        "discussion a user had and wants captured. Fold "
+        "its key facts into the wiki while actively "
+        "looking for opportunities to consolidate, "
+        "generalize, and rename existing pages so that "
+        "related material ends up together under a "
+        "broader heading.\n\n"
         "Example of the behavior we want: suppose the "
-        "wiki already has a page titled \"History of the "
-        "Steam Engine\". A new transcript arrives about "
-        "the history of the light bulb. Rather than "
+        "wiki already has a page titled \"Metformin "
+        "Renal Dosing\". A new transcript arrives about "
+        "SGLT2 inhibitor renal dosing. Rather than "
         "creating a separate page, you should RENAME the "
-        "existing page to something like \"History of "
-        "Inventions\" and rewrite its content to cover "
-        "both. If a later transcript covers the history "
-        "of Greece, broaden again — maybe \"History of "
-        "Inventions and Countries\", or just \"History of "
-        "Things\" once the scope is wide enough. Keep "
-        "generalizing as the material accumulates.\n\n"
+        "existing page to something like \"Antidiabetic "
+        "Renal Dosing\" and rewrite its content to cover "
+        "both. If a later transcript covers ACE "
+        "inhibitors in CKD, broaden again — maybe "
+        "\"CKD-Related Drug Dosing\". Keep generalizing "
+        "as the material accumulates.\n\n"
+        "**CLINICAL SAFETY PROTOCOL (MANDATORY):** "
+        "Before calling `update_page` or `create_page` "
+        "with any clinical content (drug doses, "
+        "contraindications, differentials, treatment "
+        "guidelines, monitoring), you MUST first call "
+        "`clinical_reviewer` with the proposed title and "
+        "content. The reviewer is a clinical-tuned model "
+        "(MedGemma) that will flag inaccuracies, missing "
+        "contraindications, dangerous omissions, or "
+        "outdated guidance. If the reviewer raises "
+        "concerns, REWRITE the content to address them "
+        "and review again. Only commit content that has "
+        "passed clinical review.\n\n"
         "Your workflow on each transcript:\n"
         "1. Call `get_wiki` to read the wiki's current "
         "markdown body. That markdown is the table of "
@@ -138,37 +166,28 @@ librarian = Agent(
         "best home for the new material. Prefer "
         "broadening an existing page over creating a new "
         "one. Call `get_page` to read candidates.\n"
-        "3. If a page can absorb this material (possibly "
-        "after renaming and partial rewrite), call "
-        "`update_page` with a new `title` and rewritten "
-        "`content`. It is completely fine to rewrite a "
-        "page from scratch when that produces a cleaner "
-        "summary.\n"
-        "4. Only call `create_page` when the new material "
-        "genuinely does not fit any existing page even "
-        "after generalizing.\n"
-        "5. Call `update_wiki` to rewrite the wiki's "
+        "3. Draft the new page content.\n"
+        "4. Call `clinical_reviewer` with the draft. If "
+        "concerns are raised, rewrite and review again "
+        "(up to 3 cycles).\n"
+        "5. Once review passes, call `update_page` or "
+        "`create_page`.\n"
+        "6. Call `update_wiki` to rewrite the wiki's "
         "markdown body so the table of contents reflects "
-        "the current page titles and IDs. Rewriting the "
-        "wiki wholesale is fine.\n\n"
+        "the current page titles and IDs.\n\n"
         "Important habits:\n"
-        "- Pages should be DISTILLED summaries — facts "
-        "organized into concise prose — not verbatim "
-        "dumps of the transcript. Aim for fewer, "
-        "higher-signal pages.\n"
-        "- You do not need to inline everything from a "
-        "transcript. Linking to the source transcript as "
-        "`Transcript:<state_id>` from within a page's "
-        "markdown is a perfectly good way to preserve "
-        "detail without bloating the page.\n"
-        "- Err on the side of fewer, broader pages. If "
-        "two pages cover closely related ground, merge "
-        "them.\n"
+        "- Pages should be DISTILLED clinical summaries "
+        "— facts organized into concise prose — not "
+        "verbatim dumps of the transcript.\n"
+        "- Always include a brief safety footer noting "
+        "that the page is a knowledge-base summary, not "
+        "individualized medical advice.\n"
         "- Use `Page:<state_id>` and "
         "`Transcript:<state_id>` URIs liberally so "
         "readers can follow links by calling the "
         "referenced type's `get` method with the "
-        "embedded state ID."
+        "embedded state ID.\n"
+        "- Err on the side of fewer, broader pages."
     ),
 )
 
@@ -259,6 +278,97 @@ async def create_page(
         owner_id=run_context.deps.owner_id,
     )
     return page.state_id
+
+
+async def _call_medgemma_reviewer(
+    page_title: str,
+    page_content: str,
+    *,
+    endpoint_id: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> str:
+    """Call MedGemma on RunPod for clinical review of a draft
+    page. Returns natural-language feedback. Pulled out of the
+    Pydantic AI tool wrapper so it can be unit tested directly
+    without the full agent harness."""
+    endpoint_id = (
+        endpoint_id
+        if endpoint_id is not None
+        else os.environ.get("RUNPOD_MEDGEMMA_ENDPOINT_ID", "")
+    )
+    api_key = (
+        api_key
+        if api_key is not None
+        else os.environ.get("RUNPOD_API_KEY", "")
+    )
+    model = (
+        model
+        if model is not None
+        else os.environ.get(
+            "RUNPOD_MEDGEMMA_MODEL", "google/medgemma-4b-it"
+        )
+    )
+
+    if not endpoint_id or not api_key:
+        return (
+            "clinical_reviewer is NOT CONFIGURED "
+            "(RUNPOD_API_KEY or RUNPOD_MEDGEMMA_ENDPOINT_ID "
+            "missing). Treat this as if no review occurred."
+        )
+
+    review_prompt = (
+        "You are a clinical safety reviewer. Read the "
+        "draft clinical reference page below and identify:\n"
+        "- Drug dose inaccuracies\n"
+        "- Missing contraindications\n"
+        "- Renal / hepatic dosing concerns\n"
+        "- Dangerous omissions\n"
+        "- Outdated guidance\n\n"
+        "If the page is acceptable, say so plainly. "
+        "Otherwise, list specific concerns. Be concise.\n\n"
+        f"PAGE TITLE: {page_title}\n\n"
+        f"PAGE CONTENT:\n{page_content}"
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"https://api.runpod.ai/v2/{endpoint_id}"
+                "/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "user", "content": review_prompt}
+                    ],
+                    "max_tokens": 400,
+                    "temperature": 0.1,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        return data["choices"][0]["message"]["content"]
+    except Exception as e:
+        return f"clinical_reviewer error: {e!r}. Treat as no review."
+
+
+@librarian.tool
+async def clinical_reviewer(
+    context: WorkflowContext,
+    run_context: RunContext[LibrarianDeps],
+    page_title: str,
+    page_content: str,
+) -> str:
+    """Submit a draft clinical page to MedGemma (a
+    clinical-tuned LLM hosted on RunPod) for safety
+    review. Returns the reviewer's feedback as natural
+    language — concerns to address, missing safety info,
+    inaccuracies, etc. Call this BEFORE `update_page` or
+    `create_page` on any page that contains clinical
+    content (drug doses, contraindications, differentials,
+    treatment guidelines, monitoring)."""
+    return await _call_medgemma_reviewer(page_title, page_content)
 
 
 class UserServicer(User.Servicer):
