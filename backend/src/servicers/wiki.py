@@ -144,37 +144,44 @@ librarian = Agent(
         "inhibitors in CKD, broaden again — maybe "
         "\"CKD-Related Drug Dosing\". Keep generalizing "
         "as the material accumulates.\n\n"
-        "**CLINICAL SAFETY PROTOCOL (MANDATORY):** "
-        "Before calling `update_page` or `create_page` "
-        "with any clinical content (drug doses, "
-        "contraindications, differentials, treatment "
-        "guidelines, monitoring), you MUST first call "
-        "`clinical_reviewer` with the proposed title and "
-        "content. The reviewer is a clinical-tuned model "
-        "(MedGemma) that will flag inaccuracies, missing "
-        "contraindications, dangerous omissions, or "
-        "outdated guidance. If the reviewer raises "
-        "concerns, REWRITE the content to address them "
-        "and review again. Only commit content that has "
-        "passed clinical review.\n\n"
+        "**CLINICAL SAFETY PROTOCOL — STRICT:** "
+        "You MUST call `clinical_reviewer` BEFORE every "
+        "single `create_page` or `update_page` call. No "
+        "exceptions. The reviewer is MedGemma, a "
+        "clinical-tuned model on RunPod that flags drug "
+        "dose errors, missing contraindications, and "
+        "dangerous omissions. If it raises concerns, "
+        "REWRITE the content and review again (up to 3 "
+        "cycles). Only commit content that has passed "
+        "clinical review.\n\n"
         "Your workflow on each transcript:\n"
         "1. Call `get_wiki` to read the wiki's current "
-        "markdown body. That markdown is the table of "
-        "contents; pages are referenced as "
-        "`Page:<state_id>` URIs.\n"
-        "2. Decide which existing page (if any) is the "
-        "best home for the new material. Prefer "
-        "broadening an existing page over creating a new "
-        "one. Call `get_page` to read candidates.\n"
-        "3. Draft the new page content.\n"
-        "4. Call `clinical_reviewer` with the draft. If "
-        "concerns are raised, rewrite and review again "
-        "(up to 3 cycles).\n"
-        "5. Once review passes, call `update_page` or "
-        "`create_page`.\n"
-        "6. Call `update_wiki` to rewrite the wiki's "
-        "markdown body so the table of contents reflects "
-        "the current page titles and IDs.\n\n"
+        "markdown. The body is the table of contents; "
+        "pages are referenced as `Page:<state_id>` URIs "
+        "where state_id is an opaque UUID like "
+        "`01J5Z123...`. NEVER invent IDs — only use IDs "
+        "you read out of the wiki's current content.\n"
+        "2. If the wiki body is empty or contains no "
+        "page links, SKIP step 3 and go to step 4 — "
+        "you'll create a fresh page.\n"
+        "3. (Only if existing pages are listed in the "
+        "wiki content.) Call `get_page` with one of "
+        "those exact opaque state_ids to inspect "
+        "candidates for broadening.\n"
+        "4. Draft the new page title and markdown "
+        "content based on the transcript.\n"
+        "5. Call `clinical_reviewer(page_title, "
+        "page_content)`. Read the response.\n"
+        "6. If the reviewer raised concerns, rewrite the "
+        "content addressing them, then call "
+        "`clinical_reviewer` again. Up to 3 cycles.\n"
+        "7. Call `create_page` (new) or `update_page` "
+        "(broadening an existing page using its real "
+        "state_id) with the vetted content.\n"
+        "8. Call `update_wiki` to rewrite the wiki's "
+        "markdown so the table of contents links to the "
+        "page using `Page:<state_id>` with the real ID "
+        "returned by `create_page`.\n\n"
         "Important habits:\n"
         "- Pages should be DISTILLED clinical summaries "
         "— facts organized into concise prose — not "
@@ -280,6 +287,44 @@ async def create_page(
     return page.state_id
 
 
+REVIEW_PROMPT_TEMPLATE = (
+    "You are a clinical safety reviewer. Read the "
+    "draft clinical reference page below and identify:\n"
+    "- Drug dose inaccuracies\n"
+    "- Missing contraindications\n"
+    "- Renal / hepatic dosing concerns\n"
+    "- Dangerous omissions\n"
+    "- Outdated guidance\n\n"
+    "If the page is acceptable, say so plainly. "
+    "Otherwise, list specific concerns. Be concise.\n\n"
+    "PAGE TITLE: {page_title}\n\n"
+    "PAGE CONTENT:\n{page_content}"
+)
+
+
+async def _post_review(
+    base_url: str,
+    api_key: str,
+    model: str,
+    prompt: str,
+    timeout: float,
+) -> str:
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 400,
+                "temperature": 0.1,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    return data["choices"][0]["message"]["content"]
+
+
 async def _call_medgemma_reviewer(
     page_title: str,
     page_content: str,
@@ -288,10 +333,14 @@ async def _call_medgemma_reviewer(
     api_key: str | None = None,
     model: str | None = None,
 ) -> str:
-    """Call MedGemma on RunPod for clinical review of a draft
-    page. Returns natural-language feedback. Pulled out of the
-    Pydantic AI tool wrapper so it can be unit tested directly
-    without the full agent harness."""
+    """Call the clinical reviewer for a draft page. Tries
+    MedGemma on RunPod first (production path); on timeout or
+    error, falls back to the TokenRouter gateway with a
+    clinical-safety system prompt so the librarian never
+    deadlocks on a flaky reviewer endpoint.
+
+    Pulled out of the Pydantic AI tool wrapper so it can be
+    unit tested directly without the full agent harness."""
     endpoint_id = (
         endpoint_id
         if endpoint_id is not None
@@ -310,47 +359,68 @@ async def _call_medgemma_reviewer(
         )
     )
 
-    if not endpoint_id or not api_key:
-        return (
-            "clinical_reviewer is NOT CONFIGURED "
-            "(RUNPOD_API_KEY or RUNPOD_MEDGEMMA_ENDPOINT_ID "
-            "missing). Treat this as if no review occurred."
-        )
-
-    review_prompt = (
-        "You are a clinical safety reviewer. Read the "
-        "draft clinical reference page below and identify:\n"
-        "- Drug dose inaccuracies\n"
-        "- Missing contraindications\n"
-        "- Renal / hepatic dosing concerns\n"
-        "- Dangerous omissions\n"
-        "- Outdated guidance\n\n"
-        "If the page is acceptable, say so plainly. "
-        "Otherwise, list specific concerns. Be concise.\n\n"
-        f"PAGE TITLE: {page_title}\n\n"
-        f"PAGE CONTENT:\n{page_content}"
+    review_prompt = REVIEW_PROMPT_TEMPLATE.format(
+        page_title=page_title,
+        page_content=page_content,
     )
 
-    try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                f"https://api.runpod.ai/v2/{endpoint_id}"
-                "/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "user", "content": review_prompt}
-                    ],
-                    "max_tokens": 400,
-                    "temperature": 0.1,
-                },
+    # Primary path: MedGemma on RunPod.
+    if endpoint_id and api_key:
+        try:
+            text = await _post_review(
+                base_url=(
+                    f"https://api.runpod.ai/v2/{endpoint_id}/openai/v1"
+                ),
+                api_key=api_key,
+                model=model,
+                prompt=review_prompt,
+                timeout=15.0,
             )
-            resp.raise_for_status()
-            data = resp.json()
-        return data["choices"][0]["message"]["content"]
+            logger.info(
+                "clinical_reviewer: served by MedGemma on RunPod"
+            )
+            return text
+        except Exception as e:
+            logger.warning(
+                "clinical_reviewer: MedGemma on RunPod failed "
+                "(%s); falling back to TokenRouter gateway",
+                e,
+            )
+
+    # Fallback path: TokenRouter gateway with a strong general
+    # model under a clinical-safety prompt. Architecture is
+    # identical (HTTP, OpenAI-compatible) so any sponsor's
+    # gateway can serve as the reviewer.
+    tr_key = os.environ.get("TOKEN_ROUTER_API_KEY", "")
+    tr_base = os.environ.get(
+        "TOKEN_ROUTER_BASE_URL", "https://api.tokenrouter.com/v1"
+    )
+    tr_model = os.environ.get(
+        "REVIEWER_FALLBACK_MODEL", "openai/gpt-5.2"
+    )
+    if not tr_key:
+        return (
+            "clinical_reviewer is NOT CONFIGURED. Treat this as "
+            "if no review occurred."
+        )
+
+    try:
+        text = await _post_review(
+            base_url=tr_base,
+            api_key=tr_key,
+            model=tr_model,
+            prompt=review_prompt,
+            timeout=30.0,
+        )
+        logger.info(
+            "clinical_reviewer: served by TokenRouter fallback (%s)",
+            tr_model,
+        )
+        return text
     except Exception as e:
-        return f"clinical_reviewer error: {e!r}. Treat as no review."
+        return (
+            f"clinical_reviewer error: {e!r}. Treat as no review."
+        )
 
 
 @librarian.tool
